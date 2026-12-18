@@ -290,7 +290,8 @@ static bool isCompatible(Ctx &ctx, InputFile *file) {
   return false;
 }
 
-template <class ELFT> static void doParseFile(Ctx &ctx, InputFile *file) {
+// Add symbols in File to the symbol table.
+void elf::parseFile(Ctx &ctx, InputFile *file) {
   if (!isCompatible(ctx, file))
     return;
 
@@ -312,7 +313,7 @@ template <class ELFT> static void doParseFile(Ctx &ctx, InputFile *file) {
     ctx.objectFiles.push_back(cast<ELFFileBase>(file));
     cast<ObjFile>(file)->parse();
   } else if (auto *f = dyn_cast<SharedFile>(file)) {
-    f->parse<ELFT>();
+    f->parse();
   } else if (auto *f = dyn_cast<BitcodeFile>(file)) {
     ctx.bitcodeFiles.push_back(f);
     f->parse();
@@ -322,18 +323,12 @@ template <class ELFT> static void doParseFile(Ctx &ctx, InputFile *file) {
   }
 }
 
-// Add symbols in File to the symbol table.
-void elf::parseFile(Ctx &ctx, InputFile *file) {
-  invokeELFT(doParseFile, ctx, file);
-}
-
-template <class ELFT>
-static void
-doParseFiles(Ctx &ctx,
-             const SmallVector<std::unique_ptr<InputFile>, 0> &files) {
-  // Use worker threads to intern global symbol names while the doParseFile loop
-  // below parses files. The workers use a copy of files as doParseFile may add
-  // additional files. If there is a Fatal error in doParseFile then control
+void elf::parseFiles(Ctx &ctx,
+                     const SmallVector<std::unique_ptr<InputFile>, 0> &files) {
+  llvm::TimeTraceScope timeScope("Parse input files");
+  // Use worker threads to intern global symbol names while the parseFile loop
+  // below parses files. The workers use a copy of files as parseFile may add
+  // additional files. If there is a Fatal error in parseFile then control
   // flow longjmps out of this frame while the worker threads are still running,
   // so their state remains on the heap and leaks along with ctx.
   struct InternQueue {
@@ -371,18 +366,12 @@ doParseFiles(Ctx &ctx,
           std::this_thread::yield();
       ++j;
     }
-    doParseFile<ELFT>(ctx, files[i].get());
+    parseFile(ctx, files[i].get());
   }
   queue.reset();
   ctx.symtab->concurrent = false;
   if (ctx.driver.armCmseImpLib)
     cast<ObjFile>(*ctx.driver.armCmseImpLib).importCmseSymbols();
-}
-
-void elf::parseFiles(Ctx &ctx,
-                     const SmallVector<std::unique_ptr<InputFile>, 0> &files) {
-  llvm::TimeTraceScope timeScope("Parse input files");
-  invokeELFT(doParseFiles, ctx, files);
 }
 
 // Concatenates arguments to construct a string representing an error location.
@@ -420,13 +409,13 @@ static void addDependentLibrary(Ctx &ctx, StringRef specifier,
 
 // Record the membership of a section group so that in the garbage collection
 // pass, section group members are kept or discarded as a unit.
-static void handleSectionGroup(Ctx &ctx, ArrayRef<InputSectionBase *> sections,
+static void handleSectionGroup(Ctx &ctx, ArrayRef<InputSection *> sections,
                                ArrayRef<ELF64LE::Word> entries) {
   bool hasAlloc = false;
   for (uint32_t index : entries.slice(1)) {
     if (index >= sections.size())
       return;
-    if (InputSectionBase *s = sections[index])
+    if (InputSection *s = sections[index])
       if (s != ctx.discardedSec && s->flags & SHF_ALLOC)
         hasAlloc = true;
   }
@@ -439,10 +428,10 @@ static void handleSectionGroup(Ctx &ctx, ArrayRef<InputSectionBase *> sections,
 
   // Connect the members in a circular doubly-linked list via
   // nextInSectionGroup.
-  InputSectionBase *head;
-  InputSectionBase *prev = nullptr;
+  InputSection *head;
+  InputSection *prev = nullptr;
   for (uint32_t index : entries.slice(1)) {
-    InputSectionBase *s = sections[index];
+    InputSection *s = sections[index];
     if (!s || s == ctx.discardedSec)
       continue;
     if (prev)
@@ -472,20 +461,15 @@ static decltype(auto) invokeOnKind(const ELFFileBase &f, F &&fn) {
   }
 }
 
-template <class ELFT> void ObjFile::initDwarf() {
-  dwarf = std::make_unique<DWARFCache>(std::make_unique<DWARFContext>(
-      std::make_unique<LLDDwarfObj<ELFT>>(this), "",
-      [&](Error err) { Warn(ctx) << getName() + ": " << std::move(err); },
-      [&](Error warning) {
-        Warn(ctx) << getName() << ": " << std::move(warning);
-      }));
-}
-
 DWARFCache *ELFFileBase::getDwarf() {
   assert(fileKind == ObjKind);
   llvm::call_once(initDwarf, [this]() {
-    invokeOnKind(
-        *this, [&](auto e) { cast<ObjFile>(this)->initDwarf<decltype(e)>(); });
+    dwarf = std::make_unique<DWARFCache>(std::make_unique<DWARFContext>(
+        std::make_unique<LLDDwarfObj>(cast<ObjFile>(this)), "",
+        [&](Error err) { Warn(ctx) << getName() + ": " << std::move(err); },
+        [&](Error warning) {
+          Warn(ctx) << getName() << ": " << std::move(warning);
+        }));
   });
   return dwarf.get();
 }
@@ -1041,7 +1025,7 @@ void ObjFile::initializeSections() {
       // We handle that situation gracefully by discarding dangling relocation
       // sections.
       const uint32_t info = sec.sh_info;
-      InputSectionBase *s = getRelocTarget(i, info);
+      InputSection *s = getRelocTarget(i, info);
       if (!s)
         continue;
 
@@ -1054,6 +1038,7 @@ void ObjFile::initializeSections() {
         s = makeThreadLocal<InputSection>(
             ms->file, ms->name, ms->type, ms->flags, ms->addralign(),
             ms->entsize, ms->contentMaybeDecompress());
+        s->shndx = info;
         sections[info] = s;
       }
 
@@ -1084,7 +1069,7 @@ void ObjFile::initializeSections() {
     if (!sec.sh_link || !(sec.sh_flags & SHF_LINK_ORDER))
       continue;
 
-    InputSectionBase *linkSec = nullptr;
+    InputSection *linkSec = nullptr;
     if (sec.sh_link < size)
       linkSec = this->sections[sec.sh_link];
     if (!linkSec) {
@@ -1095,9 +1080,9 @@ void ObjFile::initializeSections() {
 
     // A SHF_LINK_ORDER section is discarded if its linked-to section is
     // discarded.
-    InputSection *isec = cast<InputSection>(this->sections[i]);
+    InputSection *isec = this->sections[i];
     linkSec->dependentSections.push_back(isec);
-    if (!isa<InputSection>(linkSec))
+    if (!linkSec->isDirectToOS())
       ErrAlways(ctx)
           << "a section " << isec->name
           << " with SHF_LINK_ORDER should not refer a non-regular section: "
@@ -1222,9 +1207,9 @@ static void readGnuProperty(Ctx &ctx, const InputSection &sec, ObjFile &f) {
   }
 }
 
-InputSectionBase *ObjFile::getRelocTarget(uint32_t idx, uint32_t info) {
+InputSection *ObjFile::getRelocTarget(uint32_t idx, uint32_t info) {
   if (info < this->sections.size()) {
-    InputSectionBase *target = this->sections[info];
+    InputSection *target = this->sections[info];
 
     // Strictly speaking, a relocation section must be included in the
     // group of the section it relocates. However, LLVM 3.3 and earlier
@@ -1243,8 +1228,8 @@ InputSectionBase *ObjFile::getRelocTarget(uint32_t idx, uint32_t info) {
 
 // The function may be called concurrently for different input files. For
 // allocation, prefer makeThreadLocal which does not require holding a lock.
-InputSectionBase *ObjFile::createInputSection(uint32_t idx, const Elf_Shdr &sec,
-                                              StringRef name) {
+InputSection *ObjFile::createInputSection(uint32_t idx, const Elf_Shdr &sec,
+                                          StringRef name) {
   if (name.starts_with(".n")) {
     // The GNU linker uses .note.GNU-stack section as a marker indicating
     // that the code in the object file does not expect that the stack is
@@ -1485,7 +1470,7 @@ void ObjFile::initSectionsAndLocalSyms() {
       ErrAlways(ctx) << this << ": non-local symbol (" << i
                      << ") found at index < .symtab's sh_info (" << end << ")";
 
-    InputSectionBase *sec = sections[secIdx];
+    InputSection *sec = sections[secIdx];
     uint8_t type = eSym.getType();
     if (type == STT_FILE)
       sourceFile = CHECK2(eSym.getName(stringTable), this);
@@ -1552,7 +1537,7 @@ void ObjFile::postParse() {
       Err(ctx) << this << ": invalid section index: " << secIdx;
       continue;
     }
-    InputSectionBase *sec = sections[secIdx];
+    InputSection *sec = sections[secIdx];
     if (sec == discarded) {
       if (sym.traced) {
         printTraceSymbol(Undefined{this, sym.getName(), sym.binding,
@@ -1583,17 +1568,17 @@ SharedFile::SharedFile(Ctx &ctx, MemoryBufferRef m, StringRef defaultSoName)
       soName(defaultSoName), isNeeded(!ctx.arg.asNeeded) {}
 
 // Parse the version definitions in the object file if present, and return a
-// vector whose nth element contains a pointer to the Elf_Verdef for version
-// identifier n. Version identifiers that are not definitions map to nullptr.
+// vector whose nth element describes the Elf_Verdef for version
+// identifier n. Version identifiers that are not definitions map to {}.
 template <typename ELFT>
-static SmallVector<const void *, 0>
+static SmallVector<SharedFile::Verdef, 0>
 parseVerdefs(const uint8_t *base, const typename ELFT::Shdr *sec) {
   if (!sec)
     return {};
 
   // Build the Verdefs array by following the chain of Elf_Verdef objects
   // from the start of the .gnu.version_d section.
-  SmallVector<const void *, 0> verdefs;
+  SmallVector<SharedFile::Verdef, 0> verdefs;
   const uint8_t *verdef = base + sec->sh_offset;
   for (unsigned i = 0, e = sec->sh_info; i != e; ++i) {
     auto *curVerdef = reinterpret_cast<const typename ELFT::Verdef *>(verdef);
@@ -1601,7 +1586,7 @@ parseVerdefs(const uint8_t *base, const typename ELFT::Shdr *sec) {
     unsigned verdefIndex = curVerdef->vd_ndx;
     if (verdefIndex >= verdefs.size())
       verdefs.resize(verdefIndex + 1);
-    verdefs[verdefIndex] = curVerdef;
+    verdefs[verdefIndex] = {curVerdef->vd_hash, curVerdef->getAux()->vda_name};
   }
   return verdefs;
 }
@@ -1697,10 +1682,13 @@ static uint64_t getAlignment(ArrayRef<ELF64LE::Shdr> sections,
 // The file format for symbol versioning is perhaps a bit more complicated
 // than necessary, but you can easily understand the code if you wrap your
 // head around the data structure described above.
+void SharedFile::parse() {
+  invokeOnKind(*this, [&](auto e) { parse<decltype(e)>(); });
+}
+
 template <class ELFT> void SharedFile::parse() {
   using Elf_Dyn = typename ELFT::Dyn;
   using Elf_Shdr = typename ELFT::Shdr;
-  using Elf_Verdef = typename ELFT::Verdef;
   using Elf_Versym = typename ELFT::Versym;
 
   ArrayRef<Elf_Dyn> dynamicTags;
@@ -1758,7 +1746,6 @@ template <class ELFT> void SharedFile::parse() {
   }
 
   // DSOs are uniquified not by filename but by soname.
-  StringSaver &ss = ctx.saver;
   DenseMap<CachedHashStringRef, SharedFile *>::iterator it;
   bool wasInserted;
   std::tie(it, wasInserted) =
@@ -1792,7 +1779,12 @@ template <class ELFT> void SharedFile::parse() {
     for (size_t i = 0; i < size; ++i)
       versyms[i] = versym[i].vs_index;
   }
+  addSymbols(versyms, verneeds);
+}
 
+void SharedFile::addSymbols(ArrayRef<uint16_t> versyms,
+                            ArrayRef<uint32_t> verneeds) {
+  StringSaver &ss = ctx.saver;
   // System libraries can have a lot of symbols with versions. Using a
   // fixed buffer for computing the versions name (foo@ver) can save a
   // lot of allocations.
@@ -1867,9 +1859,7 @@ template <class ELFT> void SharedFile::parse() {
     if (ver == VER_NDX_GLOBAL)
       continue;
 
-    StringRef verName =
-        stringTable.data() +
-        reinterpret_cast<const Elf_Verdef *>(verdefs[idx])->getAux()->vda_name;
+    StringRef verName = stringTable.data() + verdefs[idx].name;
     versionedNameBuffer.clear();
     name = (name + "@" + verName).toStringRef(versionedNameBuffer);
     auto *s = ctx.symtab->addSymbol(
@@ -2166,8 +2156,3 @@ std::string elf::replaceThinLTOSuffix(Ctx &ctx, StringRef path) {
     return (path + repl).str();
   return std::string(path);
 }
-
-template void SharedFile::parse<ELF32LE>();
-template void SharedFile::parse<ELF32BE>();
-template void SharedFile::parse<ELF64LE>();
-template void SharedFile::parse<ELF64BE>();

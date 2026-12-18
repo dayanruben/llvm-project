@@ -55,7 +55,7 @@ public:
 protected:
   std::unique_ptr<Symbol *[]> symbols;
   size_t numSymbols = 0;
-  SmallVector<InputSectionBase *, 0> sections;
+  SmallVector<InputSection *, 0> sections;
 
 public:
   enum Kind : uint8_t {
@@ -81,7 +81,7 @@ public:
 
   // Returns sections. It is a runtime error to call this function
   // on files that don't have the notion of sections.
-  ArrayRef<InputSectionBase *> getSections() const {
+  ArrayRef<InputSection *> getSections() const {
     assert(fileKind == ObjKind || fileKind == BinaryKind);
     return sections;
   }
@@ -308,8 +308,6 @@ public:
   // but had one or more functions with the no_split_stack attribute.
   bool someNoSplitStack = false;
 
-  template <class ELFT> void initDwarf();
-
   void initSectionsAndLocalSyms();
   void postParse();
   void importCmseSymbols();
@@ -321,9 +319,9 @@ private:
   template <class ELFT> void initDynDbgSymbols();
   void initializeJustSymbols();
 
-  InputSectionBase *getRelocTarget(uint32_t idx, uint32_t info);
-  InputSectionBase *createInputSection(uint32_t idx, const Elf_Shdr &sec,
-                                       StringRef name);
+  InputSection *getRelocTarget(uint32_t idx, uint32_t info);
+  InputSection *createInputSection(uint32_t idx, const Elf_Shdr &sec,
+                                   StringRef name);
 
   bool shouldMerge(const Elf_Shdr &sec, StringRef name);
 
@@ -363,8 +361,13 @@ class SharedFile : public ELFFileBase {
 public:
   SharedFile(Ctx &, MemoryBufferRef m, StringRef defaultSoName);
 
-  // This is actually a vector of Elf_Verdef pointers.
-  SmallVector<const void *, 0> verdefs;
+  // Version definitions indexed by vd_ndx: vd_hash and the vda_name of the
+  // first Verdaux.
+  struct Verdef {
+    uint32_t hash = 0;
+    uint32_t name = 0;
+  };
+  SmallVector<Verdef, 0> verdefs;
 
   // Parallel to verdefs. If a version definition is referenced by a relocatable
   // file, the entry records the assigned Vernaux index in the output file and
@@ -382,7 +385,7 @@ public:
 
   static bool classof(const InputFile *f) { return f->kind() == SharedKind; }
 
-  template <typename ELFT> void parse();
+  void parse();
 
   // Used for --as-needed
   std::atomic<bool> isNeeded;
@@ -392,6 +395,8 @@ public:
   SmallVector<Symbol *, 0> requiredSymbols;
 
 private:
+  template <typename ELFT> void parse();
+  void addSymbols(ArrayRef<uint16_t> versyms, ArrayRef<uint32_t> verneeds);
   template <typename ELFT>
   std::vector<uint32_t> parseVerneed(const llvm::object::ELFFile<ELFT> &obj,
                                      const typename ELFT::Shdr *sec);
