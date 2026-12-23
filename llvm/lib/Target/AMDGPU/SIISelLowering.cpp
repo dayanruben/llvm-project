@@ -595,6 +595,8 @@ SITargetLowering::SITargetLowering(const TargetMachine &TM,
   setOperationAction({ISD::FSIN, ISD::FCOS, ISD::FDIV}, MVT::f32, Custom);
   setOperationAction(ISD::FDIV, MVT::f64, Custom);
 
+  setOperationAction({ISD::FSIN, ISD::FCOS, ISD::FPOW}, MVT::f64, Expand);
+
   setOperationAction(ISD::BF16_TO_FP, {MVT::i16, MVT::f32, MVT::f64}, Expand);
   setOperationAction(ISD::FP_TO_BF16, {MVT::i16, MVT::f32, MVT::f64}, Expand);
 
@@ -7469,7 +7471,11 @@ SITargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     MI.setDesc(TII->get(AMDGPU::COPY));
     return BB;
   case AMDGPU::ENDPGM_TRAP: {
-    if (BB->succ_empty() && std::next(MI.getIterator()) == BB->end()) {
+    if (BB->succ_empty() &&
+        next_nodbg(MachineBasicBlock::iterator(MI), BB->end(),
+                   /*SkipPseudoOp=*/false) == BB->end()) {
+      // S_ENDPGM is a terminator; keep trailing debug instructions before it.
+      BB->splice(BB->end(), BB, MI.getIterator());
       MI.setDesc(TII->get(AMDGPU::S_ENDPGM));
       MI.addOperand(MachineOperand::CreateImm(0));
       return BB;
@@ -21136,6 +21142,19 @@ void SITargetLowering::computeKnownBitsForTargetInstr(
       // Result is the data operand's value from some lane.
       VT.computeKnownBitsImpl(MI->getOperand(2).getReg(), Known, DemandedElts,
                               Depth + 1);
+      break;
+    }
+    case Intrinsic::amdgcn_cvt_pk_fp8_f32:
+    case Intrinsic::amdgcn_cvt_pk_bf8_f32:
+    case Intrinsic::amdgcn_cvt_pk_fp8_f32_e5m3: {
+      // Only the half preserved from vdst_in contributes known bits.
+      KnownBits KnownVDstIn;
+      VT.computeKnownBitsImpl(MI->getOperand(CvtPkF8VDstInMIIdx).getReg(),
+                              KnownVDstIn, DemandedElts, Depth + 1);
+      APInt VDstInBits =
+          getCvtPkF8VDstInBits(MI->getOperand(CvtPkF8WordSelMIIdx).getImm());
+      Known.Zero = KnownVDstIn.Zero & VDstInBits;
+      Known.One = KnownVDstIn.One & VDstInBits;
       break;
     }
     case Intrinsic::amdgcn_mul_u24:
